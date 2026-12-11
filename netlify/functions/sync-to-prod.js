@@ -1,16 +1,30 @@
 const https = require('https');
+const crypto = require('crypto');
+
+// Same server-side admin check as admin-db.js -- fails closed when ADMIN_PASSWORD is unset. This
+// function overwrites production content, so it must never be callable without it.
+function isAdmin(event) {
+  const expected = process.env.ADMIN_PASSWORD;
+  const given = event.headers['x-admin-password'] || '';
+  if (!expected || !given) return false;
+  const a = crypto.createHash('sha256').update(given).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
 
 function request(baseUrl, key, method, path, body, prefer) {
   return new Promise((resolve, reject) => {
     const url = new URL(baseUrl + path);
     const payload = body ? JSON.stringify(body) : null;
+    // New-style `sb_secret_...` keys are only valid as `apikey`; legacy JWT keys go in both.
+    const keyHeaders = { 'apikey': key };
+    if (key && key.startsWith('eyJ')) keyHeaders['Authorization'] = 'Bearer ' + key;
     const options = {
       hostname: url.hostname,
       path: url.pathname + url.search,
       method,
       headers: {
-        'apikey': key,
-        'Authorization': 'Bearer ' + key,
+        ...keyHeaders,
         'Content-Type': 'application/json',
         'Prefer': prefer ? `return=representation,${prefer}` : 'return=representation'
       }
@@ -34,15 +48,21 @@ exports.handler = async function(event) {
   const headers = {
     'Content-Type': 'application/json',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type'
+    'Access-Control-Allow-Headers': 'Content-Type, x-admin-password'
   };
 
   if (event.httpMethod === 'OPTIONS') return { statusCode: 200, headers, body: '' };
 
+  if (!isAdmin(event)) {
+    return { statusCode: 401, headers, body: JSON.stringify({ error: 'Unauthorized' }) };
+  }
+
+  // Service role keys (bypass Row-Level Security) for both projects, falling back to the anon keys
+  // until they're set in Netlify.
   const stgUrl = process.env.SUPABASE_URL;
-  const stgKey = process.env.SUPABASE_ANON_KEY;
+  const stgKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
   const prodUrl = process.env.PROD_SUPABASE_URL;
-  const prodKey = process.env.PROD_SUPABASE_ANON_KEY;
+  const prodKey = process.env.PROD_SUPABASE_SERVICE_ROLE_KEY || process.env.PROD_SUPABASE_ANON_KEY;
 
   if (!prodUrl || !prodKey) {
     return { statusCode: 500, headers, body: JSON.stringify({ error: 'Production Supabase credentials not configured' }) };

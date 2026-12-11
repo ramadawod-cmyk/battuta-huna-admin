@@ -237,23 +237,44 @@
 <div class="toast" id="toast"></div>
 
 <script>
-const PW = 'battuta2026';
+// The password is checked by the server functions (ADMIN_PASSWORD env var in Netlify) -- the page
+// only remembers what was typed for this tab and sends it with every request.
+const PW_KEY = 'bha_pw';
 let sites = [], curFilter = 'all', curCity = null;
 const photos = {}, selPhotos = {}, expanded = new Set();
 let mSiteId, mName, mCityId;
 
-function doLogin() {
-  if (document.getElementById('pwInput').value === PW) {
-    sessionStorage.setItem('bha','1');
-    document.getElementById('login').style.display = 'none';
-    document.getElementById('app').style.display = 'block';
-    init();
-  } else document.getElementById('loginError').textContent = 'Incorrect password.';
+function adminHeaders() {
+  return { 'Content-Type': 'application/json', 'x-admin-password': sessionStorage.getItem(PW_KEY) || '' };
 }
-function doLogout() { sessionStorage.removeItem('bha'); location.reload(); }
+
+async function doLogin() {
+  const pw = document.getElementById('pwInput').value;
+  const errEl = document.getElementById('loginError');
+  errEl.textContent = '';
+  try {
+    const r = await fetch('/.netlify/functions/admin-db', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-admin-password': pw },
+      body: JSON.stringify({ action: 'login' })
+    });
+    if (r.status === 401) { errEl.textContent = 'Incorrect password.'; return; }
+    if (!r.ok) { errEl.textContent = 'Login failed (' + r.status + '). Try again.'; return; }
+  } catch (e) {
+    errEl.textContent = 'Could not reach the server.';
+    return;
+  }
+  sessionStorage.setItem(PW_KEY, pw);
+  document.getElementById('login').style.display = 'none';
+  document.getElementById('app').style.display = 'block';
+  init();
+}
+function doLogout() { sessionStorage.removeItem(PW_KEY); sessionStorage.removeItem('bha'); location.reload(); }
 
 async function db(action, data={}) {
-  const r = await fetch('/.netlify/functions/admin-db', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action,data}) });
+  const r = await fetch('/.netlify/functions/admin-db', { method:'POST', headers:adminHeaders(), body:JSON.stringify({action,data}) });
+  // Password changed or wrong -- back to the login screen.
+  if (r.status === 401) { doLogout(); throw new Error('Unauthorized'); }
   return r.json();
 }
 
@@ -767,9 +788,10 @@ async function runSync() {
   try {
     const res = await fetch('/.netlify/functions/sync-to-prod', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: adminHeaders(),
       body: JSON.stringify({ table: selectedSyncTable })
     });
+    if (res.status === 401) { doLogout(); return; }
     const data = await res.json();
     if (data.error) throw new Error(data.error);
 
@@ -790,7 +812,7 @@ async function runSync() {
   }
 }
 
-if (sessionStorage.getItem('bha')) {
+if (sessionStorage.getItem(PW_KEY)) {
   document.getElementById('login').style.display = 'none';
   document.getElementById('app').style.display = 'block';
   init();
