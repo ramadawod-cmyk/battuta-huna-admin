@@ -1,4 +1,27 @@
 const https = require('https');
+const crypto = require('crypto');
+
+// Server-side admin check. The password lives only in the ADMIN_PASSWORD env var (Netlify, marked
+// secret) -- never in the page. Fails closed: with ADMIN_PASSWORD unset, every request is refused.
+// Compared via SHA-256 digests + timingSafeEqual so response timing doesn't leak the password.
+function isAdmin(event) {
+  const expected = process.env.ADMIN_PASSWORD;
+  const given = event.headers['x-admin-password'] || '';
+  if (!expected || !given) return false;
+  const a = crypto.createHash('sha256').update(given).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+// Uses the server-only service role key (bypasses Row-Level Security, so the tables can block the
+// public anon key). Falls back to the anon key until SUPABASE_SERVICE_ROLE_KEY is set. New-style
+// `sb_secret_...` keys are only valid as `apikey`, legacy JWT keys go in Authorization too.
+function dbKeyHeaders() {
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
+  const headers = { 'apikey': key };
+  if (key && key.startsWith('eyJ')) headers['Authorization'] = 'Bearer ' + key;
+  return headers;
+}
 
 function request(method, path, body, prefer) {
   return new Promise((resolve, reject) => {
@@ -9,8 +32,7 @@ function request(method, path, body, prefer) {
       path: url.pathname + url.search,
       method,
       headers: {
-        'apikey': process.env.SUPABASE_ANON_KEY,
-        'Authorization': 'Bearer ' + process.env.SUPABASE_ANON_KEY,
+        ...dbKeyHeaders(),
         'Content-Type': 'application/json',
         'Prefer': prefer ? `return=representation,${prefer}` : 'return=representation'
       }
@@ -34,14 +56,23 @@ exports.handler = async function(event) {
   const headers = {
     'Content-Type': 'application/json',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type'
+    'Access-Control-Allow-Headers': 'Content-Type, x-admin-password'
   };
 
   if (event.httpMethod === 'OPTIONS') return { statusCode: 200, headers, body: '' };
 
+  if (!isAdmin(event)) {
+    return { statusCode: 401, headers, body: JSON.stringify({ error: 'Unauthorized' }) };
+  }
+
   const { action, data } = JSON.parse(event.body || '{}');
 
   try {
+    // Lets the login screen check a password without loading any data.
+    if (action === 'login') {
+      return { statusCode: 200, headers, body: JSON.stringify({ ok: true }) };
+    }
+
     // Get all sites
     if (action === 'getSites') {
       const res = await request('GET', '/rest/v1/sites?select=id,name,city_id,category,description,long_description,image_url,review_status&order=city_id,name');
@@ -65,14 +96,14 @@ exports.handler = async function(event) {
     // Update image URL
     if (action === 'saveImageUrl') {
       const { name, cityId, imageUrl } = data;
-      const res = await request('PATCH', `/rest/v1/sites?name=eq.${encodeURIComponent(name)}&city_id=eq.${cityId}`, { image_url: imageUrl });
+      const res = await request('PATCH', `/rest/v1/sites?name=eq.${encodeURIComponent(name)}&city_id=eq.${encodeURIComponent(cityId)}`, { image_url: imageUrl });
       return { statusCode: 200, headers, body: JSON.stringify({ saved: true }) };
     }
 
     // Update long description
     if (action === 'saveLongDesc') {
       const { name, cityId, longDesc } = data;
-      const res = await request('PATCH', `/rest/v1/sites?name=eq.${encodeURIComponent(name)}&city_id=eq.${cityId}`, { long_description: longDesc, review_status: 'human_reviewed' });
+      const res = await request('PATCH', `/rest/v1/sites?name=eq.${encodeURIComponent(name)}&city_id=eq.${encodeURIComponent(cityId)}`, { long_description: longDesc, review_status: 'human_reviewed' });
       return { statusCode: 200, headers, body: JSON.stringify({ saved: true }) };
     }
 
